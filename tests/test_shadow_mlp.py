@@ -1,6 +1,11 @@
 import torch
 import torch.nn.functional as functional
 
+from addition_gpt.attention_free import (
+    AttentionFreeTransformer,
+    export_attention_free,
+    load_attention_free,
+)
 from addition_gpt.data import AdditionBatchGenerator
 from addition_gpt.model import ModelConfig, build_model
 from addition_gpt.shadow_mlp import (
@@ -109,6 +114,45 @@ def test_replacement_changes_logits_and_restores_teacher_mode() -> None:
     restored_logits = model(tokens)
     assert not torch.equal(teacher_logits, replaced_logits)
     assert torch.equal(teacher_logits, restored_logits)
+
+
+def test_attention_free_logits_match_all_shadow_replacement() -> None:
+    shadowed = tiny_shadowed_model("causal-prefix")
+    tokens = AdditionBatchGenerator(width=1, seed=4).batch(4).tokens
+    with shadowed.replacing(frozenset(range(shadowed.n_layers))):
+        replacement_logits = shadowed(tokens)
+    attention_free = AttentionFreeTransformer(shadowed)
+    assert torch.equal(attention_free(tokens), replacement_logits)
+
+
+def test_attention_free_state_has_no_attention_parameters() -> None:
+    attention_free = AttentionFreeTransformer(tiny_shadowed_model("causal-prefix"))
+    assert not any("attn" in name for name in attention_free.state_dict())
+    assert not any("attn" in name for name, _ in attention_free.named_modules())
+
+
+def test_exported_attention_free_checkpoint_round_trips(tmp_path) -> None:
+    shadowed = tiny_shadowed_model("causal-prefix")
+    tokens = AdditionBatchGenerator(width=1, seed=4).batch(4).tokens
+    source = tmp_path / "experiment.pt"
+    exported = tmp_path / "attention-free.pt"
+    torch.save(
+        {
+            "transformer_state_dict": shadowed.transformer.state_dict(),
+            "shadow_state_dict": shadowed.shadows.state_dict(),
+            "model_config": {
+                field: int(getattr(shadowed.transformer.cfg, field))
+                for field in ModelConfig.__dataclass_fields__
+            },
+            "shadow_config": shadowed.shadow_config.to_dict(),
+        },
+        source,
+    )
+    expected = AttentionFreeTransformer(shadowed)(tokens)
+    export_attention_free(source, exported)
+    loaded = torch.load(exported, weights_only=False)
+    assert not any("attn" in name for name in loaded["attention_free_state_dict"])
+    assert torch.equal(load_attention_free(exported, "cpu")(tokens), expected)
 
 
 def test_replacement_modes_cover_single_and_progressive_swaps() -> None:

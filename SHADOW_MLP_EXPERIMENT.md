@@ -7,9 +7,9 @@ block's input-output function well enough to replace attention after training?
 
 This repository's four-layer reversed-addition model is a controlled first
 test. Every attention block gets an independent **shadow MLP**. On a normal
-teacher forward pass, shadow layer `l` observes the normalized residual stream
-that attention receives and regresses the attention residual update that is
-added back to the stream.
+teacher forward pass, shadow layer `l` observes LayerNorm's pre-affine normalized
+residual stream and regresses the attention residual update that is added back
+to the stream.
 
 Both sides of the shadow loss are detached from the transformer. Therefore:
 
@@ -43,10 +43,13 @@ X_l = blocks.l.ln1.hook_normalized
 shape: [B, T, D]
 ```
 
-This is the normalized residual tensor from which standard GPT-2 self-attention
-constructs its queries, keys, and values. For output position `t`, causal
-attention may use `X_l[:, 0:t+1, :]` and may not use later positions. The
-causal-prefix shadow is given exactly that available prefix:
+This hook is LayerNorm's centered, unit-scale value before its learned scale and
+bias. Attention constructs queries, keys, and values from
+`ln1.w * X_l + ln1.b`; assuming nonzero scale entries, that is an invertible
+per-feature transformation with the same information. The trained shadow reads
+`X_l` itself. For output position `t`, causal attention may use
+`X_l[:, 0:t+1, :]` and may not use later positions. The causal-prefix shadow is
+given exactly that available prefix:
 
 ```text
 prefix_l,t = flatten(X_l[:, 0:t+1, :])
@@ -107,6 +110,43 @@ context, and may memorize position- or task-specific behavior. During
 teacher-forced training it sees correct preceding answer tokens. During greedy
 replacement it sees the model's generated tokens, so early shadow errors can
 move later layers and positions off the training distribution.
+
+## True attention-free inference
+
+`addition_gpt.attention_free.AttentionFreeTransformer` builds a separate module
+tree containing only:
+
+- token and positional embeddings;
+- the exact pre-affine normalization used as each shadow's input;
+- one trained causal-prefix shadow per layer;
+- the original layer-2 normalization and transformer MLP per layer;
+- final normalization and unembedding.
+
+It registers no attention module or attention parameter. Its block computation
+is:
+
+```text
+shadow_input = pre_affine_normalize(residual)
+residual_mid = residual + shadow(shadow_input)
+residual_out = residual_mid + original_mlp(ln2(residual_mid))
+```
+
+Export and run it with:
+
+```bash
+uv run python attention_free_inference.py \
+  --checkpoint artifacts/shadow_mlp/causal-prefix-seed-1/final.pt \
+  --export artifacts/shadow_mlp/causal-prefix-seed-1/attention-free.pt \
+  --problem 123+456 --problem 999+1 --device cpu
+```
+
+For seed 1, the exported model has 4,747,023 parameters, contains no parameter
+whose name includes `attn`, exactly matches the all-shadow hook path's logits,
+and scores 1,000/1,000 greedy IID additions. On one local CPU measurement at
+batch 256 and sequence length 14, ordinary attention took 32.2 ms per forward
+and the attention-free model took 19.0 ms. This preliminary latency result is
+hardware-, batch-, and implementation-specific; the attention-free model still
+has 5.9 times as many parameters as the 801,039-parameter teacher.
 
 ## Study design
 
