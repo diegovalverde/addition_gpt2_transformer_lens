@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as functional
 
 from addition_gpt.data import AdditionBatchGenerator
 from addition_gpt.model import ModelConfig, build_model
@@ -47,6 +48,22 @@ def test_causal_prefix_mlp_cannot_read_the_future() -> None:
     changed_outputs = shadow(changed)
     assert torch.equal(original_outputs[:, :3], changed_outputs[:, :3])
     assert not torch.equal(original_outputs[:, 3:], changed_outputs[:, 3:])
+
+
+def test_vectorized_causal_prefix_matches_literal_padded_mlp() -> None:
+    torch.manual_seed(2)
+    shadow = CausalPrefixShadowMLP(d_model=4, n_ctx=6, hidden_dim=8)
+    inputs = torch.randn(2, 5, 4)
+    expected = []
+    for position in range(inputs.shape[1]):
+        prefix = inputs[:, : position + 1].reshape(inputs.shape[0], -1)
+        padded = functional.pad(prefix, (0, (shadow.n_ctx - position - 1) * shadow.d_model))
+        positions = torch.full((inputs.shape[0],), position, dtype=torch.long)
+        features = torch.cat((padded, shadow.position_embedding(positions)), dim=-1)
+        hidden = functional.gelu(shadow.input_layer(features))
+        expected.append(shadow.output_layer(hidden))
+    expected_outputs = torch.stack(expected, dim=1)
+    assert torch.allclose(shadow(inputs), expected_outputs, atol=1e-6, rtol=1e-5)
 
 
 def test_shadow_distillation_gradients_do_not_reach_teacher() -> None:

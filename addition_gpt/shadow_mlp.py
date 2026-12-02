@@ -59,33 +59,33 @@ class CausalPrefixShadowMLP(nn.Module):
         super().__init__()
         self.d_model = d_model
         self.n_ctx = n_ctx
+        self.hidden_dim = hidden_dim
         self.position_embedding = nn.Embedding(n_ctx, d_model)
-        self.network = nn.Sequential(
-            nn.Linear(n_ctx * d_model + d_model, hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, d_model),
-        )
+        self.input_layer = nn.Linear(n_ctx * d_model + d_model, hidden_dim)
+        self.output_layer = nn.Linear(hidden_dim, d_model)
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         if inputs.ndim != 3 or inputs.shape[-1] != self.d_model:
             raise ValueError(
                 f"shadow inputs must have shape [batch, position, {self.d_model}]"
             )
-        batch, sequence, _ = inputs.shape
+        _, sequence, _ = inputs.shape
         if sequence > self.n_ctx:
             raise ValueError(f"sequence length {sequence} exceeds shadow context {self.n_ctx}")
-        outputs = []
-        for position in range(sequence):
-            prefix = inputs[:, : position + 1].reshape(batch, -1)
-            padded_prefix = functional.pad(
-                prefix, (0, (self.n_ctx - position - 1) * self.d_model)
-            )
-            positions = torch.full(
-                (batch,), position, dtype=torch.long, device=inputs.device
-            )
-            features = torch.cat((padded_prefix, self.position_embedding(positions)), dim=-1)
-            outputs.append(self.network(features))
-        return torch.stack(outputs, dim=1)
+        prefix_weights = self.input_layer.weight[:, : self.n_ctx * self.d_model]
+        prefix_weights = prefix_weights.reshape(self.hidden_dim, self.n_ctx, self.d_model)
+        token_contributions = torch.einsum(
+            "btd,htd->bth", inputs, prefix_weights[:, :sequence]
+        )
+        prefix_hidden = token_contributions.cumsum(dim=1)
+
+        position_weights = self.input_layer.weight[:, self.n_ctx * self.d_model :]
+        positions = torch.arange(sequence, device=inputs.device)
+        position_hidden = functional.linear(
+            self.position_embedding(positions), position_weights, self.input_layer.bias
+        )
+        hidden = functional.gelu(prefix_hidden + position_hidden.unsqueeze(0))
+        return self.output_layer(hidden)
 
 
 @dataclass
