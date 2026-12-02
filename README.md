@@ -3,6 +3,10 @@
 A small, from-scratch GPT-2-style transformer trained to add integers represented
 as reversed digit sequences. See [DESIGN.md](DESIGN.md) for the experiment design.
 
+The [shadow MLP experiment](SHADOW_MLP_EXPERIMENT.md) trains an auxiliary MLP
+beside every attention block and measures whether individual or all attention
+outputs can be replaced without losing teacher-forced or greedy accuracy.
+
 ## Setup
 
 ```bash
