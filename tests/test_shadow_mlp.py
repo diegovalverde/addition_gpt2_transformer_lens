@@ -8,7 +8,7 @@ from addition_gpt.shadow_mlp import (
     ShadowedTransformer,
     TokenwiseShadowMLP,
 )
-from shadow_mlp_experiment import replacement_modes
+from shadow_mlp_experiment import evaluation_batch_kwargs, replacement_modes
 from train import answer_loss
 
 
@@ -58,6 +58,22 @@ def test_shadow_distillation_gradients_do_not_reach_teacher() -> None:
     assert any(parameter.grad is not None for parameter in model.shadows.parameters())
 
 
+def test_observation_hooks_do_not_change_teacher_logits() -> None:
+    model = tiny_shadowed_model()
+    tokens = AdditionBatchGenerator(width=1, seed=4).batch(4).tokens
+    raw_logits = model.transformer(tokens)
+    observed_logits = model(tokens)
+    assert torch.equal(raw_logits, observed_logits)
+
+
+def test_parameter_matched_tokenwise_control_is_exact() -> None:
+    tokenwise = TokenwiseShadowMLP(d_model=128, hidden_dim=4096)
+    causal = CausalPrefixShadowMLP(d_model=128, n_ctx=30, hidden_dim=256)
+    assert sum(parameter.numel() for parameter in tokenwise.parameters()) == sum(
+        parameter.numel() for parameter in causal.parameters()
+    )
+
+
 def test_teacher_task_gradients_do_not_reach_unused_shadows() -> None:
     model = tiny_shadowed_model()
     tokens = AdditionBatchGenerator(width=1, seed=4).batch(4).tokens
@@ -84,3 +100,14 @@ def test_replacement_modes_cover_single_and_progressive_swaps() -> None:
     assert modes["only_layer_2"] == frozenset({2})
     assert modes["first_2_layers"] == frozenset({0, 1})
     assert modes["first_3_layers"] == frozenset({0, 1, 2})
+
+
+def test_evaluation_splits_map_to_generator_constraints() -> None:
+    chain = evaluation_batch_kwargs("carry-chain", 100, 200)
+    assert chain == {
+        "require_carry": False,
+        "require_units_carry_chain": True,
+        "require_carry_dependency_chain": False,
+        "min_operand": 100,
+        "max_operand": 200,
+    }

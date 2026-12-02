@@ -53,6 +53,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data-seed", type=int, default=11)
     parser.add_argument("--eval-seed", type=int, default=29)
     parser.add_argument("--eval-examples", type=int, default=1_000)
+    parser.add_argument(
+        "--eval-split",
+        choices=("iid", "carry", "carry-chain", "carry-dependency-chain", "range"),
+        default="iid",
+    )
+    parser.add_argument("--eval-min-operand", type=int, default=0)
+    parser.add_argument("--eval-max-operand", type=int)
     parser.add_argument("--checkpoint-every", type=int, default=1_000)
     parser.add_argument("--device", choices=("auto", "cpu", "mps", "cuda"), default="auto")
     parser.add_argument("--output-dir", type=Path, default=Path("artifacts/shadow_mlp"))
@@ -72,6 +79,13 @@ def parse_args() -> argparse.Namespace:
         parser.error("--schedule-steps must be positive")
     if args.checkpoint_every < 1:
         parser.error("--checkpoint-every must be positive")
+    eval_width = args.eval_width or args.width
+    if args.eval_min_operand < 0:
+        parser.error("--eval-min-operand cannot be negative")
+    if args.eval_max_operand is not None and args.eval_max_operand <= args.eval_min_operand:
+        parser.error("--eval-max-operand must be greater than --eval-min-operand")
+    if args.eval_split in {"carry-chain", "carry-dependency-chain"} and eval_width < 2:
+        parser.error(f"--eval-split {args.eval_split} requires an evaluation width of at least 2")
     return args
 
 
@@ -128,6 +142,19 @@ def replacement_modes(n_layers: int) -> list[tuple[str, frozenset[int]]]:
     return modes
 
 
+def evaluation_batch_kwargs(
+    split: str, min_operand: int, max_operand: int | None
+) -> dict[str, bool | int | None]:
+    """Translate an evaluation split into deterministic generator constraints."""
+    return {
+        "require_carry": split == "carry",
+        "require_units_carry_chain": split == "carry-chain",
+        "require_carry_dependency_chain": split == "carry-dependency-chain",
+        "min_operand": min_operand,
+        "max_operand": max_operand,
+    }
+
+
 @torch.no_grad()
 def evaluate_mode(
     model: ShadowedTransformer,
@@ -137,6 +164,9 @@ def evaluate_mode(
     examples: int,
     batch_size: int,
     seed: int,
+    split: str,
+    min_operand: int,
+    max_operand: int | None,
     device: str,
 ) -> dict[str, float]:
     generator = AdditionBatchGenerator(width, seed)
@@ -150,7 +180,9 @@ def evaluate_mode(
     with model.replacing(layers):
         while remaining:
             count = min(batch_size, remaining)
-            tokens = generator.batch(count).tokens.to(device)
+            tokens = generator.batch(
+                count, **evaluation_batch_kwargs(split, min_operand, max_operand)
+            ).tokens.to(device)
             logits = model(tokens)
             targets = tokens[:, 1:]
             mask = answer_target_mask(tokens)
@@ -183,6 +215,9 @@ def evaluate_fidelity(
     examples: int,
     batch_size: int,
     seed: int,
+    split: str,
+    min_operand: int,
+    max_operand: int | None,
     device: str,
 ) -> list[dict[str, float | int]]:
     generator = AdditionBatchGenerator(width, seed)
@@ -195,7 +230,9 @@ def evaluate_fidelity(
     with model.replacing(frozenset()):
         while remaining:
             count = min(batch_size, remaining)
-            tokens = generator.batch(count).tokens.to(device)
+            tokens = generator.batch(
+                count, **evaluation_batch_kwargs(split, min_operand, max_operand)
+            ).tokens.to(device)
             model(tokens)
             answer_positions = torch.zeros(
                 tokens.shape, dtype=torch.bool, device=tokens.device
@@ -239,6 +276,9 @@ def evaluate_experiment(
     examples: int,
     batch_size: int,
     seed: int,
+    split: str,
+    min_operand: int,
+    max_operand: int | None,
     device: str,
 ) -> dict[str, Any]:
     modes = {}
@@ -250,6 +290,9 @@ def evaluate_experiment(
             examples=examples,
             batch_size=batch_size,
             seed=seed,
+            split=split,
+            min_operand=min_operand,
+            max_operand=max_operand,
             device=device,
         )
         modes[name] = {"replacement_layers": sorted(layers), **metrics}
@@ -263,12 +306,17 @@ def evaluate_experiment(
         "width": width,
         "examples": examples,
         "seed": seed,
+        "split": split,
+        "operand_range": [min_operand, max_operand or 10**width],
         "fidelity": evaluate_fidelity(
             model,
             width=width,
             examples=examples,
             batch_size=batch_size,
             seed=seed,
+            split=split,
+            min_operand=min_operand,
+            max_operand=max_operand,
             device=device,
         ),
         "replacement_modes": modes,
@@ -473,6 +521,9 @@ def main() -> None:
         examples=args.eval_examples,
         batch_size=args.batch_size,
         seed=args.eval_seed,
+        split=args.eval_split,
+        min_operand=args.eval_min_operand,
+        max_operand=args.eval_max_operand,
         device=device,
     )
     results.update(
@@ -486,7 +537,15 @@ def main() -> None:
             "shadow_parameters": sum(parameter.numel() for parameter in model.shadows.parameters()),
         }
     )
-    result_path = checkpoint.with_name(f"{checkpoint.stem}-evaluation.json")
+    evaluation_label = (
+        f"{args.eval_split}-w{args.eval_width or args.width}-seed{args.eval_seed}"
+    )
+    if args.eval_min_operand or args.eval_max_operand is not None:
+        upper = args.eval_max_operand or 10 ** (args.eval_width or args.width)
+        evaluation_label += f"-range-{args.eval_min_operand}-{upper}"
+    result_path = checkpoint.with_name(
+        f"{checkpoint.stem}-evaluation-{evaluation_label}.json"
+    )
     result_path.write_text(json.dumps(results, indent=2) + "\n")
     print(f"saved {result_path}")
 
